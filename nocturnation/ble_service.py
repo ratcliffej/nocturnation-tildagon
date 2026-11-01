@@ -99,7 +99,12 @@ def build_device_info(bt_mac, uptime_s):
     if bt_mac is None:
         bt_mac = b"\x00" * 6
     else:
-        bt_mac = bytes(bt_mac)[:6].rjust(6, b"\x00")
+        # MicroPython bytes has no .rjust() method (CPython does); pad
+        # manually so this works on both host tests and the badge.
+        # See [[feedback-micropython-stdlib-gotchas]].
+        bt_mac = bytes(bt_mac)[:6]
+        if len(bt_mac) < 6:
+            bt_mac = b"\x00" * (6 - len(bt_mac)) + bt_mac
     out = bytearray(24)
     out[0] = SERVICE_VERSION
     out[1] = ROLE_LUME
@@ -132,6 +137,16 @@ def build_status(running_mode, lock_state, source_id, battery_pct, signal_pct):
     return bytes(out)
 
 
+
+# Hard ceiling on the encoded property-bag size. 512-byte MTU on the
+# central gives a 509-byte ATT payload window per single Write Request;
+# keep a 29-byte safety margin for ATT framing / future-proofing.
+# Anything bigger must NOT ride GATT writes - BLE L2CAP CoC is the
+# correct primitive for bulk transfer (images, firmware OTA, cue files)
+# and will land as a separate epic. See 2026-10-22 design note.
+_MAX_CONFIG_BAG_LEN = 480
+
+
 def build_lume_config_bag(settings, brightness_pct, chain_size, group_size):
     """Serialise the current Lume-role config into a property bag.
 
@@ -139,6 +154,12 @@ def build_lume_config_bag(settings, brightness_pct, chain_size, group_size):
     brightness_pct / chain_size / group_size come from the renderers
     since Settings itself doesn't own them - they're derived state we
     surface for the app.
+
+    Raises ValueError if the encoded bag exceeds _MAX_CONFIG_BAG_LEN,
+    which signals "a new key tipped us past what GATT can carry in
+    one Write Request". Fail loud: a silent long-write-drop is far
+    harder to diagnose than this exception showing up in the serial
+    log at service-register time.
     """
     entries = [
         (pb.KEY_GROUP,            pb.TYPE_U8,  pb.u8(settings.group)),
@@ -151,7 +172,13 @@ def build_lume_config_bag(settings, brightness_pct, chain_size, group_size):
     fn = getattr(settings, "friendly_name", "")
     if fn:
         entries.append((pb.KEY_FRIENDLY_NAME, pb.TYPE_UTF8, pb.utf8(fn)))
-    return pb.encode(entries)
+    encoded = pb.encode(entries)
+    if len(encoded) > _MAX_CONFIG_BAG_LEN:
+        raise ValueError(
+            "config bag %d bytes exceeds GATT single-write ceiling %d; "
+            "use L2CAP CoC for payloads this size"
+            % (len(encoded), _MAX_CONFIG_BAG_LEN))
+    return encoded
 
 
 def _channel_pref_to_u8(channel):
@@ -248,6 +275,13 @@ class BleService:
         self._window_ms = 30000
         self._bt_mac = b"\x00" * 6
         self._task = None
+        # True while a BLE client is connected. tick() pauses the
+        # pairing-window countdown while this is set, so a client that
+        # takes longer than 30 s to read + write config doesn't get
+        # kicked out mid-session. Flipped on in _serve() when a
+        # connection yields; flipped off when _service_client returns
+        # (disconnect, abort, or stop).
+        self._client_connected = False
 
     # ---------- Lifecycle ------------------------------------------------
 
@@ -256,6 +290,13 @@ class BleService:
 
     def state(self):
         return self._state
+
+    def is_client_connected(self):
+        """True while a BLE client is attached. Caller uses this to
+        pick between the 'advertising' pulse and the 'connected' solid
+        on the perimeter indicator.
+        """
+        return self._client_connected
 
     def seconds_remaining(self, now_ms):
         if not self._active or self._state != STATE_OPEN:
@@ -268,9 +309,19 @@ class BleService:
     def tick(self, now_ms):
         """Called by app.py's update() loop; drives the auto-timeout to
         STATE_ABORTED. Returns the current state so the caller can
-        react without a second call."""
+        react without a second call.
+
+        While a client is connected, the countdown pauses - the window
+        is to protect against a Lume being left announcing with no one
+        there, not against a slow client. The countdown restarts if
+        the client disconnects (clears _client_connected).
+        """
         if self._active and self._state == STATE_OPEN:
-            if now_ms - self._start_ms >= self._window_ms:
+            if self._client_connected:
+                # Reset the start reference so the window re-begins
+                # when the client eventually disconnects.
+                self._start_ms = now_ms
+            elif now_ms - self._start_ms >= self._window_ms:
                 self._state = STATE_ABORTED
         return self._state
 
@@ -287,7 +338,26 @@ class BleService:
         self._window_ms = int(pair_win_s) * 1000
         self._start_ms = now_ms
         self._state = STATE_OPEN
+        self._client_connected = False
         try:
+            # Read the actual Bluetooth MAC so the advertising name is
+            # unique instead of the all-zero default. MicroPython ESP32
+            # exposes it via bluetooth.BLE().config('mac'); the call
+            # also implicitly activates the BLE radio which aioble will
+            # pick up when it starts advertising.
+            try:
+                _, bluetooth = _import_aioble()
+                ble = bluetooth.BLE()
+                ble.active(True)
+                mac = ble.config('mac')
+                # config('mac') returns (addr_type, mac_bytes).
+                if isinstance(mac, tuple) and len(mac) == 2:
+                    self._bt_mac = bytes(mac[1])
+                else:
+                    self._bt_mac = bytes(mac)
+                print("[ble] bt_mac=%s" % ":".join("%02X" % b for b in self._bt_mac))
+            except Exception as exc:
+                print("[ble] bt_mac read failed: %s" % exc)
             self._register_service(brightness_pct, chain_size, group_size)
             self._active = True
             return True
@@ -341,20 +411,51 @@ class BleService:
         self._chr_device_info = aioble.Characteristic(
             svc, UUID(CHAR_DEVICE_INFO), read=True,
             initial=build_device_info(self._bt_mac, 0))
-        self._chr_config = aioble.Characteristic(
-            svc, UUID(CHAR_CONFIG), read=True, write=True, capture=True,
-            initial=build_lume_config_bag(
-                self._settings, brightness_pct, chain_size, group_size))
+        # write + write_no_response both enabled so a central that
+        # picks either operation (NimBLE's writeValue has both; the
+        # StickC's Config Lumes path uses write-with-response by
+        # default) reaches .written() the same way.
+        #
+        # BufferedCharacteristic (max_len=240) instead of Characteristic:
+        # aioble's base Characteristic doesn't accept max_len and sizes
+        # the GATT value buffer to the default 20 bytes - any write
+        # larger than that is silently rejected before reaching
+        # .written(). A full config bag is ~89 bytes. BufferedChar is
+        # the aioble-provided subclass that calls gatts_set_buffer with
+        # a larger size, so writes up to max_len land.
+        #
+        # DO NOT pass initial= here: BufferedCharacteristic's _register
+        # calls super()._register(handle) first (which gatts_writes the
+        # initial value to the then-default-20-byte buffer, truncating
+        # it) and only then calls gatts_set_buffer(max_len). The initial
+        # has to be written AFTER register_services so the buffer is
+        # already sized up - see the explicit .write() calls below.
+        self._chr_config = aioble.BufferedCharacteristic(
+            svc, UUID(CHAR_CONFIG), read=True, write=True,
+            write_no_response=True, capture=True, max_len=240)
         self._chr_status = aioble.Characteristic(
             svc, UUID(CHAR_STATUS), read=True,
             initial=build_status(0x11, 0x00, 0xFFFF, 0xFF, 0xFF))
+        # pair_ctrl is 1 byte so default max_len is OK; still allow
+        # write_no_response for central-side symmetry with config.
         self._chr_pair_ctrl = aioble.Characteristic(
-            svc, UUID(CHAR_PAIRING_CONTROL), write=True, capture=True)
-        self._chr_show_pt = aioble.Characteristic(
+            svc, UUID(CHAR_PAIRING_CONTROL), write=True,
+            write_no_response=True, capture=True)
+        # show_pt reserved for later LIGHT_* passthrough bursts; same
+        # BufferedCharacteristic max_len=240 story as config. Same
+        # defer-initial-write pattern.
+        self._chr_show_pt = aioble.BufferedCharacteristic(
             svc, UUID(CHAR_SHOW_PASSTHROUGH), read=True, write=True,
-            capture=True,
-            initial=pb.encode([("reserved", pb.TYPE_U8, pb.u8(0x01))]))
+            write_no_response=True, capture=True, max_len=240)
         aioble.register_services(svc)
+        # Buffers are now sized to max_len (gatts_set_buffer fired in
+        # BufferedCharacteristic._register). Safe to write the initial
+        # values at full size - a central-side read will get the whole
+        # bag back, not a 20-byte truncation.
+        self._chr_config.write(build_lume_config_bag(
+            self._settings, brightness_pct, chain_size, group_size))
+        self._chr_show_pt.write(
+            pb.encode([("reserved", pb.TYPE_U8, pb.u8(0x01))]))
 
         adv_name = compose_advertising_name(
             self._bt_mac,
@@ -385,7 +486,16 @@ class BleService:
                     services=[self._service_uuid_bytes()],
                 ) as connection:
                     print("[ble] client connected: %s" % connection.device)
-                    await self._service_client(connection)
+                    # Pause the pairing-window countdown while a client
+                    # is connected (tick() watches this flag). Cleared
+                    # in the finally so an abrupt disconnect still
+                    # releases the window.
+                    self._client_connected = True
+                    try:
+                        await self._service_client(connection)
+                    finally:
+                        self._client_connected = False
+                        print("[ble] client disconnected")
         except Exception as exc:
             print("[ble] serve error: %s" % exc)
 
@@ -397,24 +507,68 @@ class BleService:
         """Read pending characteristic writes while the client is
         connected."""
         import uasyncio as asyncio
+        print("[ble] _service_client loop entered")
+        # MTU diagnostic. aioble defaults to 23 B but NimBLE centrals
+        # (StickC) typically negotiate up to 247 on connect; our side
+        # then sees EALREADY if we try again, which is fine. Log the
+        # outcome either way for diagnostics.
+        try:
+            mtu = await connection.exchange_mtu(247)
+            print("[ble] MTU exchanged = %d" % mtu)
+        except AttributeError:
+            print("[ble] exchange_mtu unavailable; defaults in use")
+        except OSError as mtu_exc:
+            # EALREADY (120) is the "central already did it" case -
+            # benign, just means NimBLE negotiated for us.
+            if getattr(mtu_exc, "args", (None,))[0] == 120:
+                print("[ble] MTU already negotiated by central (OK)")
+            else:
+                print("[ble] exchange_mtu failed: %s" % mtu_exc)
+        except Exception as mtu_exc:
+            print("[ble] exchange_mtu failed: %s" % mtu_exc)
         try:
             while self._active and self._state == STATE_OPEN:
+                # Disconnect check first - aioble's .written() with a
+                # timeout returns asyncio.TimeoutError (not raises
+                # DeviceDisconnectedError) when the connection is gone,
+                # so without this check the loop spins forever on a
+                # dead connection and _serve never gets back to
+                # advertise() for the StickC's re-connect for the write
+                # phase. Confirmed via bench on 2026-10-22: StickC
+                # Config Lumes does scan+connect+read, disconnect,
+                # scan+connect+write - the second scan found no NTN-Lume
+                # advertiser because _serve was stuck.
+                if not connection.is_connected():
+                    print("[ble] client dropped (detected via is_connected)")
+                    break
                 # aioble's `capture=True` characteristics deliver writes
                 # via .written(); poll both in a select-shaped loop.
                 try:
                     _, cfg_data = await asyncio.wait_for(
                         self._chr_config.written(), 0.1)
                     if cfg_data is not None:
-                        status = apply_config_bag(cfg_data, self._settings)
-                        print("[ble] config write status=0x%02X" % status)
+                        print("[ble] config write received: %d bytes"
+                              % len(cfg_data))
+                        try:
+                            status = apply_config_bag(cfg_data, self._settings)
+                            print("[ble] config write status=0x%02X" % status)
+                        except Exception as apply_exc:
+                            print("[ble] apply_config_bag raised: %s" % apply_exc)
                 except asyncio.TimeoutError:
                     pass
+                except Exception as cfg_exc:
+                    print("[ble] config .written() raised: %s" % cfg_exc)
                 try:
                     _, ctrl_data = await asyncio.wait_for(
                         self._chr_pair_ctrl.written(), 0.01)
                     if ctrl_data and len(ctrl_data) >= 1:
+                        print("[ble] pairing_control write: 0x%02X" % ctrl_data[0])
                         self.notify_pairing_control(ctrl_data[0])
                 except asyncio.TimeoutError:
                     pass
+                except Exception as ctrl_exc:
+                    print("[ble] pair_ctrl .written() raised: %s" % ctrl_exc)
         except Exception as exc:
             print("[ble] client loop error: %s" % exc)
+        print("[ble] _service_client loop exited (active=%s state=%d)"
+              % (self._active, self._state))
