@@ -46,6 +46,10 @@ class MessageType:
     UID_ANNOUNCE     = 0x0E   # Lume -> Director in operator capture window
     CONFIG_WRITE     = 0x0F   # Director -> UID, HMAC-SHA256 authenticated
     CONFIG_ACK       = 0x10   # Lume -> Director best-effort apply ack
+    # DMX gain bridge: per-group live multiplier on the Lume's active
+    # wash baseline. target_class(1) + target_group(2 LE) + gain(1).
+    # Forward-compatible on v0x04 - unknown types silently drop.
+    LIGHT_GAIN       = 0x11
     EXTENSION        = 0xFF
 
 
@@ -67,4 +71,12 @@ PAYLOAD_LENGTHS = {
     MessageType.LIGHT_WASH_PULSE: 13,   # v4: +3
     MessageType.BITMAP_HEADER   : 38,
     MessageType.CLEAR_SCREEN    : 4,
+    MessageType.LIGHT_GAIN      : 4,    # DMX gain bridge
 }
+
+
+# LIGHT_GAIN gain-byte reference values. 128 is the unity point
+# (render baseline exactly); 0 forces black; >128 is overdrive,
+# honoured only when the renderer has overdrive_allowed = True.
+LIGHT_GAIN_UNITY    = 128
+LIGHT_GAIN_BLACKOUT = 0

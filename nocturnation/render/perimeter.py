@@ -109,6 +109,12 @@ class PerimeterRenderer:
         "_last_rendered",
         "_wash",
         "_rng",
+        # DMX gain bridge (Epic DMX gain bridge B4). Per-renderer live
+        # multiplier on the final set_led output. 128 = unity, 0 = black,
+        # > 128 = overdrive honoured only when _overdrive_allowed is True
+        # (USB-detect gate owned by the Tildagon app layer).
+        "_gain",
+        "_overdrive_allowed",
     )
 
     def __init__(self, rng=None):
@@ -121,6 +127,16 @@ class PerimeterRenderer:
         self._envelopes        = [None] * (LED_MAX_INDEX + 1)
         self._last_rendered = [(0, 0, 0)] * (LED_MAX_INDEX + 1)
         self._wash          = None
+        # Gain defaults to unity (render baseline exactly) so a fresh
+        # renderer keeps the pre-gain behaviour byte-for-byte until the
+        # Director emits its first LIGHT_GAIN frame.
+        self._gain = 128
+        # Tildagons are near-always USB-C powered in the field (the
+        # badge ships with a battery that's small enough that most
+        # people keep it on USB during a gig); the app layer still
+        # explicitly flips this, defaulting to False here so a fresh
+        # renderer behaves identically to pre-gain code.
+        self._overdrive_allowed = False
 
     # ------------------------------------------------------------------
     # Wash baseline - one wash struct for all 12 LEDs.
@@ -401,8 +417,42 @@ class PerimeterRenderer:
                     pr, pg, pb = self._pulse_color_at(env, elapsed, base)
                     r, g, b = pr, pg, pb
 
+            # DMX gain bridge: apply the live per-renderer gain as the
+            # final step before set_led. gain = 128 renders the baseline
+            # exactly; gain = 0 forces black; gain > 128 is overdrive,
+            # honoured only when _overdrive_allowed is True.
+            g_eff = self._gain
+            if g_eff != 128:
+                if g_eff > 128 and not self._overdrive_allowed:
+                    g_eff = 128
+                if g_eff == 0:
+                    r = g = b = 0
+                else:
+                    # int div by 128 is a cheap shift on MicroPython;
+                    # _clip saturates per channel so overdrive doesn't wrap.
+                    r = _clip((r * g_eff) >> 7)
+                    g = _clip((g * g_eff) >> 7)
+                    b = _clip((b * g_eff) >> 7)
+
             self._last_rendered[i] = (r, g, b)
             set_led(i, r, g, b)
+
+    # DMX gain bridge (Epic B4). Called by the receive dispatch on
+    # arrival of a LIGHT_GAIN frame addressed to this Tildagon's group.
+    def set_gain(self, gain):
+        """Set the live gain multiplier (0..255). 128 = unity."""
+        if gain < 0:
+            gain = 0
+        elif gain > 255:
+            gain = 255
+        self._gain = gain
+
+    def gain(self):
+        return self._gain
+
+    def set_overdrive_allowed(self, allowed):
+        """Flip the overdrive gate (app layer owns this on USB-detect)."""
+        self._overdrive_allowed = bool(allowed)
 
     def _pulse_color_at(self, env, elapsed, baseline):
         # Release falls back to baseline so a wash-active LED fades

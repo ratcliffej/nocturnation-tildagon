@@ -159,3 +159,54 @@ class TestFrameRejection:
         bad[8] = 0x05
         with pytest.raises(FrameError):
             parse_frame(bytes(bad))
+
+
+# DMX gain bridge (Epic B4). LIGHT_GAIN is a 4-byte payload carrying
+# target_class + target_group (u16 LE) + gain. Director sends this
+# at ~20 Hz during LD performance to scale the active wash baseline.
+LIGHT_GAIN_VECTOR = bytes([
+    0x4E, 0x4E,          # "NN"
+    0x04,                # protocol_version
+    0x01, 0x00,          # source_id LE
+    0x2C,                # sequence (44)
+    0x00,                # hop_count
+    0x11,                # message_type LIGHT_GAIN
+    0x04,                # payload_len
+    0x01,                # target_class = Light
+    0xA3, 0x01,          # target_group = 0x01A3 LE
+    0xC0,                # gain = 192 (overdrive, ~150 %)
+])
+
+
+class TestLightGainPayload:
+    def test_header_and_payload(self):
+        f = parse_frame(LIGHT_GAIN_VECTOR)
+        assert f.message_type == MessageType.LIGHT_GAIN
+        assert f.payload_len == 4
+        assert f.target_class == 0x01
+        assert f.target_group == 0x01A3
+        assert f.gain == 192
+
+    def test_blackout_broadcast(self):
+        # Blackout = broadcast target (class=0, group=0) with gain=0.
+        buf = bytearray(LIGHT_GAIN_VECTOR)
+        buf[9]  = 0x00   # target_class
+        buf[10] = 0x00   # target_group low
+        buf[11] = 0x00   # target_group high
+        buf[12] = 0x00   # gain
+        f = parse_frame(bytes(buf))
+        assert f.target_class == 0
+        assert f.target_group == 0
+        assert f.gain == 0
+
+    def test_full_overdrive_byte(self):
+        buf = bytearray(LIGHT_GAIN_VECTOR)
+        buf[12] = 0xFF   # gain = 255 (~199 %)
+        f = parse_frame(bytes(buf))
+        assert f.gain == 0xFF
+
+    def test_wrong_payload_len_rejected(self):
+        bad = bytearray(LIGHT_GAIN_VECTOR)
+        bad[8] = 0x03   # claim 3-byte payload, spec is 4
+        with pytest.raises(FrameError):
+            parse_frame(bytes(bad))
