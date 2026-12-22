@@ -652,3 +652,80 @@ class TestLedAddressingResponsiveness:
             "500 host ticks with 12 active envelopes took %.3f s; " \
             "expected < 1.0 s. Per-LED envelope work may have regressed." \
             % elapsed
+
+
+class TestDmxGainBridge:
+    """Epic DMX gain bridge B4. set_gain() applies a live multiplier to
+    every rendered pixel; 128 = unity, 0 = black, > 128 = overdrive gated
+    by set_overdrive_allowed()."""
+
+    def _wash_frame(self, **overrides):
+        class F:
+            r1 = 200; g1 = 100; b1 = 50
+            r2 = 0;   g2 = 0;   b2 = 0
+            wash_attack = 0
+            wash_release = 10
+            intensity    = 255
+            cycle_ms     = 0
+            ttl_seconds  = 0
+            pulse_response = 1
+        f = F()
+        for k, v in overrides.items():
+            setattr(f, k, v)
+        return f
+
+    def test_unity_gain_renders_baseline_exactly(self):
+        r = PerimeterRenderer(rng=always_pass_rng)
+        r.on_light_wash(self._wash_frame(), now_ms=0)
+        r.set_gain(128)
+        cap, set_led = make_capture()
+        r.tick(now_ms=10, set_led=set_led)
+        for _i, red, grn, blu in cap:
+            assert red == 200
+            assert grn == 100
+            assert blu == 50
+
+    def test_half_gain_halves_every_channel(self):
+        r = PerimeterRenderer(rng=always_pass_rng)
+        r.on_light_wash(self._wash_frame(), now_ms=0)
+        r.set_gain(64)
+        cap, set_led = make_capture()
+        r.tick(now_ms=10, set_led=set_led)
+        # 200 * 64 / 128 = 100, 100 * 64 / 128 = 50, 50 * 64 / 128 = 25
+        # Integer div via >> 7 gives floor; accept ±1 for rounding.
+        for _i, red, grn, blu in cap:
+            assert 99  <= red <= 101
+            assert 49  <= grn <= 51
+            assert 24  <= blu <= 26
+
+    def test_zero_gain_forces_black(self):
+        r = PerimeterRenderer(rng=always_pass_rng)
+        r.on_light_wash(self._wash_frame(), now_ms=0)
+        r.set_gain(0)
+        cap, set_led = make_capture()
+        r.tick(now_ms=10, set_led=set_led)
+        for _i, red, grn, blu in cap:
+            assert red == 0 and grn == 0 and blu == 0
+
+    def test_overdrive_clamps_without_usb(self):
+        # Battery mode: gain 255 (~199 %) must clamp at unity so the
+        # baseline renders as-is, not doubled.
+        r = PerimeterRenderer(rng=always_pass_rng)
+        r.on_light_wash(self._wash_frame(r1=100, g1=0, b1=0), now_ms=0)
+        r.set_overdrive_allowed(False)
+        r.set_gain(255)
+        cap, set_led = make_capture()
+        r.tick(now_ms=10, set_led=set_led)
+        for _i, red, _grn, _blu in cap:
+            assert 99 <= red <= 101   # clamped to unity
+
+    def test_overdrive_saturates_with_usb(self):
+        # USB mode: gain 255 on baseline 200 saturates at 255 per channel.
+        r = PerimeterRenderer(rng=always_pass_rng)
+        r.on_light_wash(self._wash_frame(r1=200, g1=0, b1=0), now_ms=0)
+        r.set_overdrive_allowed(True)
+        r.set_gain(255)
+        cap, set_led = make_capture()
+        r.tick(now_ms=10, set_led=set_led)
+        for _i, red, _grn, _blu in cap:
+            assert red == 255   # saturated, not wrapped

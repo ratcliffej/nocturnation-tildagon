@@ -2566,6 +2566,7 @@ class NocturNationApp(app.App):
                        MessageType.LIGHT_WASH,
                        MessageType.LIGHT_WASH_END,
                        MessageType.LIGHT_WASH_PULSE,
+                       MessageType.LIGHT_GAIN,
                        MessageType.TEXT_DISPLAY,
                        MessageType.CLEAR_SCREEN):
             return
@@ -2638,6 +2639,15 @@ class NocturNationApp(app.App):
                 self._render_force_paint = True
             if cls in LCD_CLASSES:
                 self._lcd_renderer.on_light_wash_pulse(frame, now_ms)
+        elif mt == MessageType.LIGHT_GAIN:
+            # DMX gain bridge (Epic B4). LIGHT_GAIN is strictly an
+            # addressable-ring concern on Tildagon; the LCD renderer
+            # doesn't model a persistent wash the same way, so route
+            # to the perimeter only. Force a paint so the new gain
+            # takes effect before the next scheduled tick.
+            if cls in PERIMETER_CLASSES:
+                self._renderer.set_gain(frame.gain)
+                self._render_force_paint = True
 
     def _lcd_background_rgb01(self):
         # Falls back to black if no wash is active or the runtime time

@@ -98,6 +98,10 @@ class Frame:
         "clear_target_group",
         "clear_text",         # bool: clear the text surface
         "clear_bitmap",       # bool: clear the bitmap surface
+        # LIGHT_GAIN-specific (DMX gain bridge). target_class and
+        # target_group reuse the slots above; `gain` carries the u8
+        # multiplier (128 = unity, 0 = black, >128 = overdrive).
+        "gain",
     )
 
     def __init__(self):
@@ -145,6 +149,7 @@ class Frame:
         self.clear_target_group = None
         self.clear_text = None
         self.clear_bitmap = None
+        self.gain = None
 
 
 def parse_frame(buf):
@@ -256,6 +261,15 @@ def parse_frame(buf):
         f.led_mode      = p[10]    # v4
         f.led_modifier1 = p[11]    # v4
         f.led_modifier2 = p[12]    # v4
+    elif f.message_type == MessageType.LIGHT_GAIN:
+        # DMX gain bridge: 4-byte payload.
+        #   0   target_class  (0 = all classes)
+        #   1-2 target_group  (u16 LE; 0 = all groups / grand master)
+        #   3   gain          (128 = unity, 0 = black, >128 = overdrive)
+        p = f.payload
+        f.target_class = p[0]
+        f.target_group = p[1] | (p[2] << 8)
+        f.gain         = p[3]
     elif f.message_type == MessageType.TEXT_DISPLAY:
         # v3 variable-length layout. See protocol manual §3.3.6.
         #
